@@ -1,0 +1,148 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: OceanView-Agent — research-only evaluation of the active alarm (Phase 1)
+
+Parameters:
+  BedrockModelId:
+    Type: String
+    Default: us.amazon.nova-lite-v1:0
+  ScheduleEnabled:
+    Type: String
+    Default: "true"
+    AllowedValues:
+      - "true"
+      - "false"
+
+Conditions:
+  ScheduleOn: !Equals [!Ref ScheduleEnabled, "true"]
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 120
+    MemorySize: 512
+    Architectures:
+      - x86_64
+    CodeUri: .
+
+Resources:
+  AgentMemoryTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: OceanView-AgentMemory
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+        - AttributeName: sk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+        - AttributeName: sk
+          KeyType: RANGE
+
+  ReportsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub oceanview-agent-reports-${AWS::AccountId}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  EvaluateFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: oceanview-agent-evaluate
+      Handler: src.handlers.evaluate.handler
+      Description: Read-only evaluation of the active OceanView alarm. Does not trade or edit rules.
+      Timeout: 900
+      MemorySize: 1024
+      Environment:
+        Variables:
+          BEDROCK_MODEL_ID: !Ref BedrockModelId
+          BEDROCK_MAX_TOKENS: "2048"
+          MAX_EXPERIMENTS: "0"
+          RESEARCH_ONLY: "true"
+          TABLE_JOBS_STATUS: OceanView-JobsStatus
+          TABLE_TREND_CHANGE_5M_ENTRIES: OceanView-TrendChange5mEntries
+          TABLE_TREND_CHANGE_15M_ENTRIES: OceanView-TrendChange15mEntries
+          TABLE_CANDLES: OceanView-Candles
+          TABLE_AGENT_MEMORY: !Ref AgentMemoryTable
+          REPORTS_BUCKET: !Ref ReportsBucket
+          SUCCESS_MIN_MFE_PCT: "0.10"
+          SUCCESS_REQUIRE_MFE_GT_MAE: "true"
+          MIN_SAMPLE: "30"
+      Policies:
+        - AWSLambdaBasicExecutionRole
+        - Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:Scan
+              Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/OceanView-JobsStatus
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:Query
+              Resource:
+                - !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/OceanView-JobsStatus
+                - !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/OceanView-TrendChange5mEntries
+                - !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/OceanView-TrendChange5mEntries/index/OutcomeStatusIndex
+                - !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/OceanView-TrendChange15mEntries
+                - !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/OceanView-TrendChange15mEntries/index/OutcomeStatusIndex
+                - !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/OceanView-Candles
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+              Resource: !GetAtt AgentMemoryTable.Arn
+            - Effect: Allow
+              Action:
+                - dynamodb:Scan
+              Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/OceanView-Tickers
+            - Effect: Allow
+              Action:
+                - s3:PutObject
+                - s3:GetObject
+              Resource: !Sub ${ReportsBucket.Arn}/*
+            - Effect: Allow
+              Action:
+                - s3:ListBucket
+              Resource: !GetAtt ReportsBucket.Arn
+            - Effect: Allow
+              Action:
+                - secretsmanager:GetSecretValue
+              Resource: !Sub arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:oceanview/alpaca-*
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+                - bedrock:InvokeModelWithResponseStream
+              Resource:
+                - !Sub arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${BedrockModelId}
+                - arn:aws:bedrock:*::foundation-model/amazon.nova-lite-v1:0
+      Events:
+        AfterClose:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: cron(0 19 ? * MON-FRI *)
+            ScheduleExpressionTimezone: America/New_York
+            State: !If [ScheduleOn, ENABLED, DISABLED]
+            Input: '{"action":"nightly"}'
+            Description: Weekday 7:00 PM report. Mag Last per ticker, the active alarm, and the SPX indicator. Suggestions are not applied.
+
+Outputs:
+  EvaluateFunctionArn:
+    Value: !GetAtt EvaluateFunction.Arn
+  ReportsBucketName:
+    Value: !Ref ReportsBucket
+  AgentMemoryTableName:
+    Value: !Ref AgentMemoryTable
+  ScheduleEnabled:
+    Value: !Ref ScheduleEnabled

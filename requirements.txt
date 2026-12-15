@@ -1,0 +1,4 @@
+# boto3 is in the Lambda Python 3.12 image. It is listed so local runs resolve it.
+boto3
+strands-agents
+tzdata
